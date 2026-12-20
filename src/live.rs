@@ -196,6 +196,12 @@ impl Live {
         v
     }
 
+    /// Host facts without sampling anything.
+    pub fn host_only() -> (String, String, String, u64) {
+        let os = System::long_os_version().unwrap_or_else(|| System::name().unwrap_or_default());
+        (System::host_name().unwrap_or_default(), os, System::kernel_version().unwrap_or_default(), System::uptime())
+    }
+
     pub fn host(&self) -> (String, String, String, u64) {
         let os = System::long_os_version().unwrap_or_else(|| System::name().unwrap_or_default());
         (System::host_name().unwrap_or_default(), os, System::kernel_version().unwrap_or_default(), System::uptime())

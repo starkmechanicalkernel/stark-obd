@@ -59,4 +59,5 @@ case ":${PATH}:" in
 esac
 say ""
 say "Open the dashboard:   stark-obd"
+say "Health check:         stark-obd check"
 say "One-off report:       stark-obd snapshot"

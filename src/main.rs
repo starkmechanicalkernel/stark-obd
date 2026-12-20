@@ -3,6 +3,7 @@
 //! macOS, Linux and Windows. Read-only: it never changes anything.
 //! Copyright 2026 Stark Mechanical Kernel (StarkMK). Apache License 2.0; see LICENSE and NOTICE.
 
+mod health;
 mod live;
 mod probes;
 
@@ -36,6 +37,22 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Health check: what is wrong and how to fix it, in plain English (formerly Stark Doctor).
+    #[command(alias = "doctor")]
+    Check {
+        /// Machine-readable report.
+        #[arg(long)]
+        json: bool,
+        /// Skip slow checks (looking for updates).
+        #[arg(long)]
+        quick: bool,
+        /// Only warnings and problems.
+        #[arg(long)]
+        problems: bool,
+        /// No colours.
+        #[arg(long)]
+        no_color: bool,
+    },
 }
 
 #[derive(Default, Clone)]
@@ -45,6 +62,8 @@ struct Probes {
     codes: Vec<Item>,
     hardware: Vec<Item>,
     done: bool,
+    health: Vec<health::Finding>,
+    health_done: bool,
 }
 
 fn gather(live_hw: Vec<Item>) -> Probes {
@@ -54,7 +73,7 @@ fn gather(live_hw: Vec<Item>) -> Probes {
     let h = std::thread::spawn(probes::hardware_extra);
     let mut hardware = h.join().unwrap_or_default();
     hardware.extend(live_hw);
-    Probes { settings: s.join().unwrap_or_default(), startup: st.join().unwrap_or_default(), codes: c.join().unwrap_or_default(), hardware, done: true }
+    Probes { settings: s.join().unwrap_or_default(), startup: st.join().unwrap_or_default(), codes: c.join().unwrap_or_default(), hardware, done: true, health: vec![], health_done: false }
 }
 
 /// Hardware facts that come from the live sampler (CPU, memory, disks, interfaces, battery).
@@ -92,7 +111,7 @@ fn hardware_from_live(l: &Live) -> Vec<Item> {
     v
 }
 
-const TABS: [&str; 6] = ["Live", "Processes", "Codes", "Settings", "Startup", "Hardware"];
+const TABS: [&str; 7] = ["Live", "Health", "Processes", "Codes", "Settings", "Startup", "Hardware"];
 
 #[derive(PartialEq, Clone, Copy)]
 enum Sort {
@@ -129,9 +148,18 @@ impl App {
         let hw = hardware_from_live(&self.live);
         let p = self.probes.clone();
         *p.lock().unwrap() = Probes::default();
+        let p2 = p.clone();
         std::thread::spawn(move || {
             let r = gather(hw);
-            *p.lock().unwrap() = r;
+            let mut g = p.lock().unwrap();
+            let (health, health_done) = (std::mem::take(&mut g.health), g.health_done);
+            *g = Probes { health, health_done, ..r };
+        });
+        std::thread::spawn(move || {
+            let findings = health::run_all(false);
+            let mut g = p2.lock().unwrap();
+            g.health = findings;
+            g.health_done = true;
         });
     }
 
@@ -150,14 +178,15 @@ impl App {
         f.render_widget(tabs, rows[0]);
         match self.tab {
             0 => self.draw_live(f, rows[1]),
-            1 => self.draw_procs(f, rows[1]),
+            1 => self.draw_health(f, rows[1]),
+            2 => self.draw_procs(f, rows[1]),
             n => self.draw_items(f, rows[1], n),
         }
         let help = if self.typing {
             format!(" filter: {}▏  Enter done · Esc clear", self.filter)
         } else {
-            let extra = match self.tab { 1 => " · c/m/n sort", 0 => "", _ => " · r rescan" };
-            format!(" 1-6/Tab switch · ↑↓ PgUp/PgDn scroll · / filter{extra} · q quit{}", if self.filter.is_empty() { String::new() } else { format!(" · filter \"{}\"", self.filter) })
+            let extra = match self.tab { 2 => " · c/m/n sort", 0 => "", _ => " · r rescan" };
+            format!(" 1-7/Tab switch · ↑↓ PgUp/PgDn scroll · / filter{extra} · q quit{}", if self.filter.is_empty() { String::new() } else { format!(" · filter \"{}\"", self.filter) })
         };
         f.render_widget(Paragraph::new(help).style(Style::default().fg(Color::DarkGray)), rows[2]);
     }
@@ -217,6 +246,44 @@ impl App {
         f.render_widget(Table::new(rows, [Constraint::Min(16), Constraint::Length(7), Constraint::Length(9)]).header(Row::new(vec!["Busiest programs", "CPU", "Memory"]).style(Style::default().add_modifier(Modifier::BOLD))).block(Block::default().borders(Borders::ALL)), right[2]);
     }
 
+    fn draw_health(&self, f: &mut Frame, area: Rect) {
+        let probes = self.probes.lock().unwrap();
+        if !probes.health_done {
+            let dots = ".".repeat((self.started.elapsed().as_millis() / 400 % 4) as usize);
+            f.render_widget(Paragraph::new(format!("\n  Checking this computer{dots}\n  (looking for updates can take a minute)")).block(Block::default().borders(Borders::ALL).title(" Health ")), area);
+            return;
+        }
+        let s = health::summarize(&probes.health);
+        let verdict = match health::exit_code(&s) {
+            0 => Span::styled("Healthy.", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+            1 => Span::styled(format!("Mostly fine: {} thing(s) to look at.", s.warn), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            _ => Span::styled(format!("Needs attention: {} problem(s), {} warning(s).", s.fail, s.warn), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        };
+        let mut lines = vec![Line::from(vec![verdict, Span::styled(format!("   {} ok · {} warnings · {} problems", s.ok, s.warn, s.fail), Style::default().fg(Color::DarkGray))])];
+        let q = self.filter.to_lowercase();
+        let mut area_name = "";
+        for f in probes.health.iter().filter(|f| q.is_empty() || format!("{} {} {}", f.area, f.title, f.detail).to_lowercase().contains(&q)) {
+            if f.area != area_name {
+                area_name = f.area;
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(area_name, Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan))));
+            }
+            let (sym, st) = match f.status {
+                health::Status::Ok => ("✓", Style::default().fg(Color::Green)),
+                health::Status::Warn => ("!", Style::default().fg(Color::Yellow)),
+                health::Status::Fail => ("✗", Style::default().fg(Color::Red)),
+                _ => ("·", Style::default().fg(Color::DarkGray)),
+            };
+            lines.push(Line::from(vec![Span::styled(format!(" {sym} "), st), Span::raw(format!("{:<32}", f.title)), Span::raw(f.detail.clone())]));
+            if !f.fix.is_empty() && f.status >= health::Status::Warn {
+                lines.push(Line::from(Span::styled(format!("     → {}", f.fix), Style::default().fg(Color::DarkGray))));
+            }
+        }
+        let visible = area.height.saturating_sub(2) as usize;
+        let start = self.scroll.min(lines.len().saturating_sub(visible));
+        f.render_widget(Paragraph::new(lines.into_iter().skip(start).collect::<Vec<_>>()).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title(" Health ")), area);
+    }
+
     fn draw_procs(&self, f: &mut Frame, area: Rect) {
         let q = self.filter.to_lowercase();
         let mut p: Vec<_> = self.live.procs.iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q)).cloned().collect();
@@ -236,9 +303,9 @@ impl App {
     fn draw_items(&self, f: &mut Frame, area: Rect, tab: usize) {
         let probes = self.probes.lock().unwrap().clone();
         let (items, intro) = match tab {
-            2 => (&probes.codes, "The computer's own \"fault codes\": crash reports, kernel panics, failed services and logged errors."),
-            3 => (&probes.settings, "Security, update, power, sharing and hidden settings. Yellow = worth a look."),
-            4 => (&probes.startup, "Everything that starts by itself at login or boot."),
+            3 => (&probes.codes, "The computer's own \"fault codes\": crash reports, kernel panics, failed services and logged errors."),
+            4 => (&probes.settings, "Security, update, power, sharing and hidden settings. Yellow = worth a look."),
+            5 => (&probes.startup, "Everything that starts by itself at login or boot."),
             _ => (&probes.hardware, "What is inside this computer."),
         };
         if !probes.done {
@@ -281,7 +348,7 @@ impl App {
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return false,
             KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => return false,
-            KeyCode::Char(d @ '1'..='6') => { self.tab = d as usize - '1' as usize; self.scroll = 0; self.filter.clear(); }
+            KeyCode::Char(d @ '1'..='7') => { self.tab = d as usize - '1' as usize; self.scroll = 0; self.filter.clear(); }
             KeyCode::Tab | KeyCode::Right => { self.tab = (self.tab + 1) % TABS.len(); self.scroll = 0; self.filter.clear(); }
             KeyCode::BackTab | KeyCode::Left => { self.tab = (self.tab + TABS.len() - 1) % TABS.len(); self.scroll = 0; self.filter.clear(); }
             KeyCode::Down | KeyCode::Char('j') => self.scroll += 1,
@@ -290,10 +357,10 @@ impl App {
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(15),
             KeyCode::Home => self.scroll = 0,
             KeyCode::Char('/') => { self.typing = true; self.filter.clear(); }
-            KeyCode::Char('c') if self.tab == 1 => self.sort = Sort::Cpu,
-            KeyCode::Char('m') if self.tab == 1 => self.sort = Sort::Mem,
-            KeyCode::Char('n') if self.tab == 1 => self.sort = Sort::Name,
-            KeyCode::Char('r') if self.tab >= 2 => { self.started = Instant::now(); self.start_probes(); }
+            KeyCode::Char('c') if self.tab == 2 => self.sort = Sort::Cpu,
+            KeyCode::Char('m') if self.tab == 2 => self.sort = Sort::Mem,
+            KeyCode::Char('n') if self.tab == 2 => self.sort = Sort::Name,
+            KeyCode::Char('r') if self.tab == 1 || self.tab >= 3 => { self.started = Instant::now(); self.start_probes(); }
             _ => {}
         }
         true
@@ -332,6 +399,7 @@ fn snapshot(as_json: bool) -> Result<()> {
     std::thread::sleep(Duration::from_millis(1000));
     l.refresh();
     let p = gather(hardware_from_live(&l));
+    let checks = health::run_all(true);
     let mut top = l.procs.clone();
     top.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
     top.truncate(10);
@@ -342,7 +410,7 @@ fn snapshot(as_json: bool) -> Result<()> {
             "host": host, "os": os, "kernel": kernel, "uptime_s": up,
             "live": { "cpu_percent": l.cpu, "load": l.load(), "memory_used": l.mem_used, "memory_total": l.mem_total, "swap_used": l.swap_used, "swap_total": l.swap_total,
                       "net_rx_per_s": l.rx_rate, "net_tx_per_s": l.tx_rate, "battery": l.batt, "temperatures_c": l.temps, "top_processes": top },
-            "disks": l.disks(), "codes": p.codes, "settings": p.settings, "startup": p.startup, "hardware": p.hardware,
+            "health": { "summary": health::summarize(&checks), "findings": checks }, "disks": l.disks(), "codes": p.codes, "settings": p.settings, "startup": p.startup, "hardware": p.hardware,
         }))?);
         return Ok(());
     }
@@ -353,6 +421,11 @@ fn snapshot(as_json: bool) -> Result<()> {
         println!("Battery {:.0}% ({}){}{}", b.percent, b.state, b.health_percent.map(|h| format!(" · health {h:.0}%")).unwrap_or_default(), b.cycles.map(|c| format!(" · {c} cycles")).unwrap_or_default());
     }
     println!("Busiest: {}", top.iter().take(5).map(|p| format!("{} {:.0}%", p.name, p.cpu)).collect::<Vec<_>>().join(", "));
+    println!("\n== HEALTH");
+    for f in &checks {
+        println!("  {} {:<32} {}", f.status.symbol(), f.title, f.detail);
+        if !f.fix.is_empty() && f.status >= health::Status::Warn { println!("      → {}", f.fix); }
+    }
     for (title, items) in [("CODES", &p.codes), ("SETTINGS", &p.settings), ("STARTUP", &p.startup), ("HARDWARE", &p.hardware)] {
         println!("\n== {title}");
         let mut g = String::new();
@@ -365,6 +438,34 @@ fn snapshot(as_json: bool) -> Result<()> {
     Ok(())
 }
 
+fn check(as_json: bool, quick: bool, problems: bool, no_color: bool) -> Result<()> {
+    let color = !no_color && !as_json && std::io::IsTerminal::is_terminal(&std::io::stdout()) && std::env::var_os("NO_COLOR").is_none();
+    if !as_json && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        eprintln!("Checking this computer{}…", if quick { "" } else { " (looking for updates can take a minute; --quick skips it)" });
+    }
+    let findings = health::run_all(quick);
+    let s = health::summarize(&findings);
+    let code = health::exit_code(&s);
+    let (host, _, _, _) = Live::host_only();
+    let shown: Vec<_> = findings.into_iter().filter(|f| !problems || f.status >= health::Status::Warn).collect();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "tool": "stark-obd check", "version": env!("CARGO_PKG_VERSION"), "host": host, "summary": s, "findings": shown }))?);
+        std::process::exit(code);
+    }
+    let paint = |c: &str, t: &str| if color { format!("\x1b[{c}m{t}\x1b[0m") } else { t.to_string() };
+    println!("\n{}  {}", paint("1", "Stark OBD · health check"), paint("2", &host));
+    let mut area = "";
+    for f in &shown {
+        if f.area != area { area = f.area; println!("\n{}", paint("1", area)); }
+        let sym = match f.status { health::Status::Ok => paint("32", "✓"), health::Status::Warn => paint("33", "!"), health::Status::Fail => paint("31", "✗"), _ => paint("2", f.status.symbol()) };
+        println!("  {sym} {:<30} {}", f.title, f.detail);
+        if !f.fix.is_empty() && f.status >= health::Status::Warn { println!("    {} {}", paint("2", "→"), f.fix); }
+    }
+    let verdict = match code { 0 => paint("32", "Healthy."), 1 => paint("33", &format!("Mostly fine: {} thing(s) to look at.", s.warn)), _ => paint("31", &format!("Needs attention: {} problem(s), {} warning(s).", s.fail, s.warn)) };
+    println!("\n{verdict}  {}\n", paint("2", &format!("{} ok · {} warnings · {} problems", s.ok, s.warn, s.fail)));
+    std::process::exit(code);
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -375,5 +476,6 @@ fn main() -> Result<()> {
             dashboard()
         }
         Some(Cmd::Snapshot { json }) => snapshot(json),
+        Some(Cmd::Check { json, quick, problems, no_color }) => check(json, quick, problems, no_color),
     }
 }
